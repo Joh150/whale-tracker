@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
 import os
 import pandas as pd
+import requests
 from edgar import get_filings, set_identity
 from supabase import create_client
 
@@ -8,6 +10,87 @@ supabase = create_client(
     os.environ["SUPABASE_URL"].strip(),
     os.environ["SUPABASE_KEY"].strip(),
 )
+
+OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
+
+
+def _normalize_cusip(value: str | None) -> str:
+    if not value:
+        return ""
+    cleaned = "".join(ch for ch in str(value).upper().strip() if ch.isalnum())
+    return cleaned[:9] if len(cleaned) >= 9 else ""
+
+
+def resolve_cusips_to_tickers(client, cusips: list[str]) -> dict[str, str]:
+    normalized = sorted({c for c in (_normalize_cusip(x) for x in cusips) if c})
+    if not normalized:
+        return {}
+
+    ticker_map: dict[str, str] = {}
+
+    # 1. Load cached mappings from Supabase
+    for i in range(0, len(normalized), 200):
+        chunk = normalized[i : i + 200]
+        res = (
+            client.table("cusip_ticker_map")
+            .select("cusip,ticker")
+            .in_("cusip", chunk)
+            .execute()
+        )
+        for row in res.data or []:
+            if row.get("cusip") and row.get("ticker"):
+                ticker_map[row["cusip"]] = row["ticker"]
+
+    missing = [c for c in normalized if c not in ticker_map]
+    if not missing:
+        return ticker_map
+
+    # 2. Query OpenFIGI for uncached CUSIPs
+    api_key = os.environ.get("OPENFIGI_API_KEY", "").strip()
+    batch_size = 100 if api_key else 10
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["X-OPENFIGI-APIKEY"] = api_key
+
+    cache_rows = []
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for i in range(0, len(missing), batch_size):
+        chunk = missing[i : i + batch_size]
+        jobs = [{"idType": "ID_CUSIP", "idValue": c} for c in chunk]
+        try:
+            resp = requests.post(OPENFIGI_URL, headers=headers, json=jobs, timeout=20)
+            resp.raise_for_status()
+            results = resp.json()
+        except Exception as exc:
+            print(f"OpenFIGI mapping error: {exc}")
+            continue
+
+        for cusip, item in zip(chunk, results):
+            matches = (item or {}).get("data") or []
+            chosen = next(
+                (m for m in matches if m.get("ticker") and m.get("exchCode") == "US"),
+                next((m for m in matches if m.get("ticker")), None),
+            )
+            ticker = (chosen or {}).get("ticker")
+            if ticker:
+                ticker_map[cusip] = ticker
+            cache_rows.append({
+                "cusip": cusip,
+                "ticker": ticker,
+                "exchange": (chosen or {}).get("exchCode"),
+                "figi": (chosen or {}).get("figi"),
+                "security_name": (chosen or {}).get("name"),
+                "updated_at": now_iso,
+            })
+
+    # 3. Persist new mappings so future runs skip OpenFIGI
+    for i in range(0, len(cache_rows), 200):
+        client.table("cusip_ticker_map").upsert(
+            cache_rows[i : i + 200], on_conflict="cusip"
+        ).execute()
+
+    return ticker_map
 
 
 def run_13dg_crawler(limit: int = 100):
@@ -39,6 +122,7 @@ def run_13dg_crawler(limit: int = 100):
                 "filer_name": str(getattr(primary_person, "name", "") or ""),
                 "issuer_name": str(getattr(issuer_info, "name", "") or ""),
                 "issuer_cusip": str(getattr(issuer_info, "cusip", "") or ""),
+                "ticker": None,
                 "total_shares": pd.to_numeric(getattr(obj, "total_shares", None), errors="coerce"),
                 "total_percent": pd.to_numeric(getattr(obj, "total_percent", None), errors="coerce"),
                 "purpose_text": str(purpose)[:4000] if purpose else None,
@@ -57,6 +141,14 @@ def run_13dg_crawler(limit: int = 100):
         if acc:
             deduped[acc] = row
     payload = list(deduped.values())
+
+    cusip_map = resolve_cusips_to_tickers(
+        supabase, [r.get("issuer_cusip") for r in payload]
+    )
+    for r in payload:
+        c = _normalize_cusip(r.get("issuer_cusip"))
+        if c in cusip_map:
+            r["ticker"] = cusip_map[c]
 
     for i in range(0, len(payload), 200):
         supabase.table("beneficial_ownership_filings").upsert(
