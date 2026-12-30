@@ -13,8 +13,8 @@ st.set_page_config(
 
 @st.cache_resource
 def get_db():
-    url = st.secrets.get("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
-    key = st.secrets.get("SUPABASE_KEY") or os.environ.get("SUPABASE_KEY")
+    url = (st.secrets.get("SUPABASE_URL") or os.environ.get("SUPABASE_URL") or "").strip()
+    key = (st.secrets.get("SUPABASE_KEY") or os.environ.get("SUPABASE_KEY") or "").strip()
     if not url or not key:
         st.error("Missing SUPABASE_URL or SUPABASE_KEY in Streamlit Secrets.")
         st.stop()
@@ -29,22 +29,22 @@ def load_investors():
 
 
 @st.cache_data(ttl=300)
-def load_snapshots(investor_id: str | None = None):
+def load_snapshots(cik: str | None = None):
     db = get_db()
     query = db.table("holdings_snapshots").select("*")
-    if investor_id:
-        query = query.eq("investor_id", investor_id)
-    res = query.order("report_date", desc=True).limit(2000).execute()
+    if cik:
+        query = query.eq("cik", cik)
+    res = query.order("period_end", desc=True).limit(2000).execute()
     return pd.DataFrame(res.data or [])
 
 
 @st.cache_data(ttl=300)
-def load_briefs(investor_id: str | None = None):
+def load_briefs(cik: str | None = None):
     db = get_db()
     query = db.table("agent_briefs").select("*")
-    if investor_id:
-        query = query.eq("investor_id", investor_id)
-    res = query.order("created_at", desc=True).limit(25).execute()
+    if cik:
+        query = query.eq("cik", cik)
+    res = query.order("filing_date", desc=True).limit(25).execute()
     return pd.DataFrame(res.data or [])
 
 
@@ -62,14 +62,14 @@ label_col = "name" if "name" in investors_df.columns else investors_df.columns[0
 investor_names = ["All Investors"] + investors_df[label_col].dropna().tolist()
 selected_label = st.sidebar.selectbox("Investor", investor_names)
 
-selected_id = None
-if selected_label != "All Investors" and "id" in investors_df.columns:
-    match = investors_df.loc[investors_df[label_col] == selected_label, "id"]
+selected_cik = None
+if selected_label != "All Investors" and "cik" in investors_df.columns:
+    match = investors_df.loc[investors_df[label_col] == selected_label, "cik"]
     if not match.empty:
-        selected_id = match.iloc[0]
+        selected_cik = match.iloc[0]
 
-snapshots_df = load_snapshots(selected_id)
-briefs_df = load_briefs(selected_id)
+snapshots_df = load_snapshots(selected_cik)
+briefs_df = load_briefs(selected_cik)
 
 # Top metrics
 col1, col2, col3 = st.columns(3)
@@ -78,10 +78,12 @@ col2.metric("Snapshot Rows", len(snapshots_df))
 
 latest_period = "—"
 if not snapshots_df.empty:
-    for date_col in ("report_date", "period_of_report", "filing_date", "created_at"):
+    for date_col in ("period_end", "report_date", "period_of_report", "filing_date", "created_at"):
         if date_col in snapshots_df.columns:
-            latest_period = str(snapshots_df[date_col].dropna().max())[:10]
-            break
+            vals = snapshots_df[date_col].dropna()
+            if not vals.empty:
+                latest_period = str(vals.max())[:10]
+                break
 col3.metric("Latest Period", latest_period)
 
 # Tabs
@@ -101,7 +103,7 @@ with tab_holdings:
             None,
         )
         name_col = next(
-            (c for c in ("issuer_name", "company_name", "security_name", "cusip") if c in snapshots_df.columns),
+            (c for c in ("issuer", "issuer_name", "company_name", "security_name", "cusip") if c in snapshots_df.columns),
             None,
         )
 
@@ -131,9 +133,21 @@ with tab_briefs:
         st.info("No AI briefs generated yet.")
     else:
         for _, row in briefs_df.iterrows():
-            title = row.get("title") or row.get("report_date") or "Brief"
+            title = (
+                row.get("title")
+                or row.get("filing_date")
+                or row.get("period_end")
+                or row.get("cik")
+                or "Brief"
+            )
             with st.expander(str(title), expanded=True):
-                body = row.get("summary") or row.get("content") or row.get("brief") or ""
+                body = (
+                    row.get("summary_text")
+                    or row.get("summary")
+                    or row.get("content")
+                    or row.get("brief")
+                    or ""
+                )
                 st.markdown(str(body))
 
 with tab_investors:
