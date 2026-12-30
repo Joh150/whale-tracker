@@ -159,16 +159,19 @@ with tab_13d:
             df_13d["pct_delta"] = pd.NA
 
         def _signal(row):
-            form = str(row.get("form_type") or "")
-            if form == "SCHEDULE 13D":
-                return "NEW / INITIAL"
-            delta = row.get("share_delta")
-            if pd.notna(delta):
-                if delta > 0:
-                    return "ADD (INFERRED)"
-                if delta < 0:
-                    return "TRIM (INFERRED)"
-            return "AMENDED (VERIFY ITEM 4/5)"
+    form = str(row.get("form_type") or "")
+    shares = row.get("total_shares_num")
+    if form == "SCHEDULE 13D":
+        return "NEW / INITIAL"
+    if pd.notna(shares) and shares == 0:
+        return "EXIT / 0 SHARES (VERIFY)"
+    delta = row.get("share_delta")
+    if pd.notna(delta):
+        if delta > 0:
+            return "ADD (INFERRED)"
+        if delta < 0:
+            return "TRIM (INFERRED)"
+    return "NO PRIOR FILING (VERIFY ITEM 4/5)"
 
         df_13d["signal"] = df_13d.apply(_signal, axis=1)
         df_13d = df_13d.sort_values("filing_date", ascending=False)
