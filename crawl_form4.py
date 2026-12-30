@@ -16,6 +16,15 @@ def _safe_bool(val):
     return bool(val)
 
 
+def _pick(row: dict, *keys):
+    for k in keys:
+        if k in row and row[k] is not None and not (isinstance(row[k], float) and pd.isna(row[k])):
+            v = str(row[k]).strip()
+            if v != "":
+                return row[k]
+    return None
+
+
 def run_form4_crawler(filings_per_ticker: int = 10):
     res = (
         supabase.table("watchlist_tickers")
@@ -30,6 +39,7 @@ def run_form4_crawler(filings_per_ticker: int = 10):
 
     rows = []
     for ticker in tickers:
+        ticker_count = 0
         try:
             filings = Company(ticker).get_filings(form="4")
             for filing in filings.head(filings_per_ticker):
@@ -43,36 +53,42 @@ def run_form4_crawler(filings_per_ticker: int = 10):
                     is_director = _safe_bool(getattr(form4, "is_director", False))
                     is_officer = _safe_bool(getattr(form4, "is_officer", False))
 
-                    txs = getattr(form4, "transactions", None)
-                    if txs is None:
+                    df = None
+                    if hasattr(form4, "to_dataframe"):
+                        df = form4.to_dataframe()
+                    if df is None or (isinstance(df, pd.DataFrame) and df.empty):
+                        mt = getattr(form4, "market_trades", None)
+                        df = mt if isinstance(mt, pd.DataFrame) else None
+
+                    if df is None or df.empty:
                         continue
 
-                    # Support DataFrame or iterable of transaction objects
-                    if isinstance(txs, pd.DataFrame):
-                        records = txs.to_dict(orient="records")
-                    else:
-                        records = [t if isinstance(t, dict) else t.__dict__ for t in txs]
-
-                    for t in records:
-                        shares = pd.to_numeric(
-                            t.get("shares") or t.get("transaction_shares"), errors="coerce"
-                        )
-                        if pd.isna(shares):
+                    for t in df.to_dict(orient="records"):
+                        shares_raw = _pick(t, "shares", "Shares", "transaction_shares", "Shares Traded")
+                        shares = pd.to_numeric(shares_raw, errors="coerce")
+                        if pd.isna(shares) or shares == 0:
                             continue
-                        price = pd.to_numeric(
-                            t.get("price_per_share") or t.get("transaction_price_per_share"),
-                            errors="coerce",
+
+                        price_raw = _pick(
+                            t,
+                            "price_per_share",
+                            "Price",
+                            "price",
+                            "transaction_price_per_share",
                         )
-                        code = str(t.get("transaction_code") or t.get("code") or "")
-                        ad = str(t.get("acquired_disposed") or t.get("ad") or "")
-                        tx_date = t.get("transaction_date") or t.get("date")
+                        price = pd.to_numeric(price_raw, errors="coerce")
+
+                        code = str(_pick(t, "transaction_code", "Code", "code", "Transaction Code") or "")
+                        ad = str(_pick(t, "acquired_disposed", "Acquired/Disposed", "ad", "A/D") or "")
+                        tx_date = _pick(t, "transaction_date", "Date", "date", "Transaction Date")
+                        row_owner = str(_pick(t, "owner_name", "Insider", "reporting_owner") or owner_name)
 
                         rows.append({
                             "accession_number": str(filing.accession_no),
                             "ticker": ticker,
                             "filing_date": str(filing.filing_date),
                             "transaction_date": str(tx_date)[:10] if tx_date else None,
-                            "owner_name": owner_name,
+                            "owner_name": row_owner,
                             "owner_cik": owner_cik,
                             "is_director": is_director,
                             "is_officer": is_officer,
@@ -81,12 +97,13 @@ def run_form4_crawler(filings_per_ticker: int = 10):
                             "price_per_share": None if pd.isna(price) else float(price),
                             "acquired_disposed": ad,
                         })
+                        ticker_count += 1
                 except Exception as exc:
                     print(f"Skipping Form 4 {ticker} {getattr(filing, 'accession_no', '')}: {exc}")
+            print(f"{ticker}: parsed {ticker_count} transaction rows")
         except Exception as exc:
             print(f"Skipping ticker {ticker}: {exc}")
 
-    # Deduplicate batch on the unique key before upserting
     deduped = {}
     for r in rows:
         key = (
