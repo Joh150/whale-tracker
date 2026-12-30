@@ -25,6 +25,47 @@ def _fetch_rows(table: str, order_col: str | None = None, desc: bool = True, lim
     return res.data or []
 
 
+@st.cache_data(ttl=300)
+def _fetch_cusip_ticker_map() -> dict[str, str]:
+    try:
+        rows = (
+            supabase.table("cusip_ticker_map")
+            .select("cusip,ticker")
+            .limit(5000)
+            .execute()
+            .data
+            or []
+        )
+    except Exception:
+        return {}
+    return {
+        str(r["cusip"]).strip().upper(): str(r["ticker"]).strip()
+        for r in rows
+        if r.get("cusip") and r.get("ticker")
+    }
+
+
+def _attach_tickers(df: pd.DataFrame) -> pd.DataFrame:
+    cusip_lookup = _fetch_cusip_ticker_map()
+    out = df.copy()
+    norm_cusip = (
+        out["issuer_cusip"]
+        .fillna("")
+        .astype(str)
+        .str.upper()
+        .str.replace(r"[^A-Z0-9]", "", regex=True)
+        .str[:9]
+        if "issuer_cusip" in out.columns
+        else pd.Series("", index=out.index)
+    )
+    mapped = norm_cusip.map(cusip_lookup)
+    if "ticker" in out.columns:
+        out["ticker"] = out["ticker"].where(out["ticker"].notna() & (out["ticker"].astype(str).str.strip() != ""), mapped)
+    else:
+        out["ticker"] = mapped
+    return out
+
+
 investors = _fetch_rows("investors", order_col="name", desc=False, limit=100)
 investor_df = pd.DataFrame(investors)
 
@@ -40,6 +81,12 @@ with st.sidebar:
         choice = st.selectbox("Investor", options)
         if choice != "All Investors":
             selected_cik = label_map[choice]
+
+    st.divider()
+    if st.button("Clear cache"):
+        st.cache_data.clear()
+        st.cache_resource.clear()
+        st.rerun()
 
 st.title("SEC Whale Tracker")
 
@@ -88,13 +135,68 @@ with tab_13d:
         .select("*")
         .in_("form_type", ["SCHEDULE 13D", "SCHEDULE 13D/A"])
         .order("filing_date", desc=True)
-        .limit(200)
+        .limit(400)
         .execute()
         .data
         or []
     )
     if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        df_13d = _attach_tickers(pd.DataFrame(rows))
+        df_13d["total_shares_num"] = pd.to_numeric(df_13d.get("total_shares"), errors="coerce")
+        df_13d["total_percent_num"] = pd.to_numeric(df_13d.get("total_percent"), errors="coerce")
+
+        sort_cols = [c for c in ["filer_cik", "issuer_cusip", "filing_date", "id"] if c in df_13d.columns]
+        if sort_cols:
+            df_13d = df_13d.sort_values(sort_cols)
+
+        grp_cols = [c for c in ["filer_cik", "issuer_cusip"] if c in df_13d.columns]
+        if grp_cols:
+            df_13d["prev_shares"] = df_13d.groupby(grp_cols)["total_shares_num"].shift(1)
+            df_13d["share_delta"] = df_13d["total_shares_num"] - df_13d["prev_shares"]
+            df_13d["pct_delta"] = df_13d["total_percent_num"] - df_13d.groupby(grp_cols)["total_percent_num"].shift(1)
+        else:
+            df_13d["share_delta"] = pd.NA
+            df_13d["pct_delta"] = pd.NA
+
+        def _signal(row):
+            form = str(row.get("form_type") or "")
+            if form == "SCHEDULE 13D":
+                return "NEW / INITIAL"
+            delta = row.get("share_delta")
+            if pd.notna(delta):
+                if delta > 0:
+                    return "ADD (INFERRED)"
+                if delta < 0:
+                    return "TRIM (INFERRED)"
+            return "AMENDED (VERIFY ITEM 4/5)"
+
+        df_13d["signal"] = df_13d.apply(_signal, axis=1)
+        df_13d = df_13d.sort_values("filing_date", ascending=False)
+
+        preferred_cols = [
+            "signal",
+            "ticker",
+            "form_type",
+            "filing_date",
+            "event_date",
+            "filer_name",
+            "issuer_name",
+            "issuer_cusip",
+            "total_shares",
+            "share_delta",
+            "total_percent",
+            "pct_delta",
+            "purpose_text",
+        ]
+        ordered_cols = [c for c in preferred_cols if c in df_13d.columns] + [
+            c for c in df_13d.columns if c not in preferred_cols and not c.endswith("_num") and c != "prev_shares"
+        ]
+
+        st.caption(
+            "Tickers resolve from cusip_ticker_map (with CUSIP fallback). "
+            "Signals on 13D/A are inferred from filing-to-filing share deltas—verify Item 4/5 for group changes, derivatives, or reclassifications."
+        )
+        st.dataframe(df_13d[ordered_cols], use_container_width=True)
     else:
         st.info("No Schedule 13D / 13D/A filings in Supabase yet.")
 
@@ -110,7 +212,8 @@ with tab_13g:
         or []
     )
     if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        df_13g = _attach_tickers(pd.DataFrame(rows))
+        st.dataframe(df_13g, use_container_width=True)
     else:
         st.info("No Schedule 13G / 13G/A filings in Supabase yet.")
 
