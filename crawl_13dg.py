@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import os
+import time
 import pandas as pd
 import requests
 from edgar import get_filings, set_identity
@@ -24,6 +25,7 @@ def _normalize_cusip(value: str | None) -> str:
 def resolve_cusips_to_tickers(client, cusips: list[str]) -> dict[str, str]:
     normalized = sorted({c for c in (_normalize_cusip(x) for x in cusips) if c})
     if not normalized:
+        print("OpenFIGI: 0 normalized CUSIPs found.")
         return {}
 
     ticker_map: dict[str, str] = {}
@@ -42,10 +44,11 @@ def resolve_cusips_to_tickers(client, cusips: list[str]) -> dict[str, str]:
                 ticker_map[row["cusip"]] = row["ticker"]
 
     missing = [c for c in normalized if c not in ticker_map]
+    print(f"CUSIPs: {len(normalized)} total, {len(ticker_map)} cached, {len(missing)} uncached.")
     if not missing:
         return ticker_map
 
-    # 2. Query OpenFIGI for uncached CUSIPs
+    # 2. Query OpenFIGI for uncached CUSIPs (with 429 retry/backoff)
     api_key = os.environ.get("OPENFIGI_API_KEY", "").strip()
     batch_size = 100 if api_key else 10
     headers = {"Content-Type": "application/json"}
@@ -58,12 +61,24 @@ def resolve_cusips_to_tickers(client, cusips: list[str]) -> dict[str, str]:
     for i in range(0, len(missing), batch_size):
         chunk = missing[i : i + batch_size]
         jobs = [{"idType": "ID_CUSIP", "idValue": c} for c in chunk]
-        try:
-            resp = requests.post(OPENFIGI_URL, headers=headers, json=jobs, timeout=20)
-            resp.raise_for_status()
-            results = resp.json()
-        except Exception as exc:
-            print(f"OpenFIGI mapping error: {exc}")
+
+        results = None
+        for attempt in range(3):
+            try:
+                resp = requests.post(OPENFIGI_URL, headers=headers, json=jobs, timeout=20)
+                if resp.status_code == 429:
+                    wait = int(resp.headers.get("Retry-After", 15 * (attempt + 1)))
+                    print(f"OpenFIGI rate limited (429); sleeping {wait}s...")
+                    time.sleep(wait)
+                    continue
+                resp.raise_for_status()
+                results = resp.json()
+                break
+            except Exception as exc:
+                print(f"OpenFIGI mapping error (attempt {attempt + 1}): {exc}")
+                time.sleep(3 * (attempt + 1))
+
+        if not isinstance(results, list):
             continue
 
         for cusip, item in zip(chunk, results):
@@ -84,12 +99,16 @@ def resolve_cusips_to_tickers(client, cusips: list[str]) -> dict[str, str]:
                 "updated_at": now_iso,
             })
 
+        if not api_key and i + batch_size < len(missing):
+            time.sleep(6)
+
     # 3. Persist new mappings so future runs skip OpenFIGI
     for i in range(0, len(cache_rows), 200):
         client.table("cusip_ticker_map").upsert(
             cache_rows[i : i + 200], on_conflict="cusip"
         ).execute()
 
+    print(f"OpenFIGI: upserted {len(cache_rows)} cache rows, resolved {len(ticker_map)} tickers.")
     return ticker_map
 
 
@@ -147,8 +166,7 @@ def run_13dg_crawler(limit: int = 100):
     )
     for r in payload:
         c = _normalize_cusip(r.get("issuer_cusip"))
-        if c in cusip_map:
-            r["ticker"] = cusip_map[c]
+        r["ticker"] = cusip_map.get(c)
 
     for i in range(0, len(payload), 200):
         supabase.table("beneficial_ownership_filings").upsert(
