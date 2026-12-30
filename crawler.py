@@ -53,7 +53,7 @@ def summarize_moves(name, filing_date, df):
         f"Focus on new buys, complete exits, and biggest weight changes.\n\n"
         f"{moves[['Issuer', 'Action', 'Value_curr', 'Pct_Portfolio', 'Share_Change']].to_string(index=False)}"
     )
-    resp = ai_client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+    resp = ai_client.models.generate_content(model="gemini-2.5-flash-lite", contents=prompt)
     return resp.text
 
 
