@@ -46,12 +46,11 @@ def run_13dg_crawler(limit: int = 100):
         except Exception as exc:
             print(f"Skipping 13D/G {getattr(filing, 'accession_no', 'unknown')}: {exc}")
 
-cleaned = [
+    cleaned = [
         {k: (None if pd.isna(v) else v) for k, v in r.items()}
         for r in rows
     ]
 
-    # Deduplicate within the batch on the unique conflict key
     deduped = {}
     for row in cleaned:
         acc = row.get("accession_number")
@@ -65,3 +64,7 @@ cleaned = [
         ).execute()
 
     print(f"Upserted {len(payload)} Schedule 13D/13G filings.")
+
+
+if __name__ == "__main__":
+    run_13dg_crawler()
