@@ -46,18 +46,22 @@ def run_13dg_crawler(limit: int = 100):
         except Exception as exc:
             print(f"Skipping 13D/G {getattr(filing, 'accession_no', 'unknown')}: {exc}")
 
-    cleaned = [
+cleaned = [
         {k: (None if pd.isna(v) else v) for k, v in r.items()}
         for r in rows
     ]
 
-    for i in range(0, len(cleaned), 200):
+    # Deduplicate within the batch on the unique conflict key
+    deduped = {}
+    for row in cleaned:
+        acc = row.get("accession_number")
+        if acc:
+            deduped[acc] = row
+    payload = list(deduped.values())
+
+    for i in range(0, len(payload), 200):
         supabase.table("beneficial_ownership_filings").upsert(
-            cleaned[i : i + 200], on_conflict="accession_number"
+            payload[i : i + 200], on_conflict="accession_number"
         ).execute()
 
-    print(f"Upserted {len(cleaned)} Schedule 13D/13G filings.")
-
-
-if __name__ == "__main__":
-    run_13dg_crawler()
+    print(f"Upserted {len(payload)} Schedule 13D/13G filings.")
