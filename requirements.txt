@@ -1,0 +1,6 @@
+edgartools
+pandas
+supabase
+streamlit
+plotly
+google-genai
