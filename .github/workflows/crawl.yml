@@ -34,6 +34,7 @@ jobs:
           SEC_IDENTITY: ${{ secrets.SEC_IDENTITY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          OPENFIGI_API_KEY: ${{ secrets.OPENFIGI_API_KEY }}
         run: python crawl_13dg.py
 
       - name: Run Form 4 crawler
