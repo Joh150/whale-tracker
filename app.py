@@ -60,7 +60,10 @@ def _attach_tickers(df: pd.DataFrame) -> pd.DataFrame:
     )
     mapped = norm_cusip.map(cusip_lookup)
     if "ticker" in out.columns:
-        out["ticker"] = out["ticker"].where(out["ticker"].notna() & (out["ticker"].astype(str).str.strip() != ""), mapped)
+        out["ticker"] = out["ticker"].where(
+            out["ticker"].notna() & (out["ticker"].astype(str).str.strip() != ""),
+            mapped,
+        )
     else:
         out["ticker"] = mapped
     return out
@@ -115,7 +118,11 @@ with tab_13f:
         c3.metric("Latest Period", str(latest_period))
 
         if {"issuer", "value_usd"}.issubset(df_13f.columns):
-            latest_df = df_13f[df_13f["period_end"] == latest_period] if "period_end" in df_13f.columns else df_13f
+            latest_df = (
+                df_13f[df_13f["period_end"] == latest_period]
+                if "period_end" in df_13f.columns
+                else df_13f
+            )
             chart_df = (
                 latest_df.groupby("issuer", as_index=False)["value_usd"]
                 .sum()
@@ -159,19 +166,19 @@ with tab_13d:
             df_13d["pct_delta"] = pd.NA
 
         def _signal(row):
-    form = str(row.get("form_type") or "")
-    shares = row.get("total_shares_num")
-    if form == "SCHEDULE 13D":
-        return "NEW / INITIAL"
-    if pd.notna(shares) and shares == 0:
-        return "EXIT / 0 SHARES (VERIFY)"
-    delta = row.get("share_delta")
-    if pd.notna(delta):
-        if delta > 0:
-            return "ADD (INFERRED)"
-        if delta < 0:
-            return "TRIM (INFERRED)"
-    return "NO PRIOR FILING (VERIFY ITEM 4/5)"
+            form = str(row.get("form_type") or "")
+            shares = row.get("total_shares_num")
+            if form == "SCHEDULE 13D":
+                return "NEW / INITIAL"
+            if pd.notna(shares) and shares == 0:
+                return "EXIT / 0 SHARES (VERIFY)"
+            delta = row.get("share_delta")
+            if pd.notna(delta):
+                if delta > 0:
+                    return "ADD (INFERRED)"
+                if delta < 0:
+                    return "TRIM (INFERRED)"
+            return "NO PRIOR FILING (VERIFY ITEM 4/5)"
 
         df_13d["signal"] = df_13d.apply(_signal, axis=1)
         df_13d = df_13d.sort_values("filing_date", ascending=False)
@@ -192,7 +199,9 @@ with tab_13d:
             "purpose_text",
         ]
         ordered_cols = [c for c in preferred_cols if c in df_13d.columns] + [
-            c for c in df_13d.columns if c not in preferred_cols and not c.endswith("_num") and c != "prev_shares"
+            c
+            for c in df_13d.columns
+            if c not in preferred_cols and not c.endswith("_num") and c != "prev_shares"
         ]
 
         st.caption(
