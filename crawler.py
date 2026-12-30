@@ -7,9 +7,11 @@ from google import genai
 
 # 1. Authenticate
 set_identity(os.environ.get("SEC_IDENTITY", "YourName your.email@example.com"))
-supabase = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
+supabase_url = os.environ["SUPABASE_URL"].strip()
+supabase_key = os.environ["SUPABASE_KEY"].strip()
+supabase = create_client(supabase_url, supabase_key)
 gemini_api_key = os.environ.get("GEMINI_API_KEY")
-ai_client = genai.Client(api_key=gemini_api_key) if gemini_api_key else None
+ai_client = genai.Client(api_key=gemini_api_key.strip()) if gemini_api_key else None
 
 
 def clean_13f_df(filing_obj):
@@ -17,6 +19,16 @@ def clean_13f_df(filing_obj):
     # Combine duplicate CUSIP rows (crucial for combination reports like Temasek/Berkshire)
     df = df.groupby(["Cusip", "Issuer"], as_index=False).sum()
     return df
+
+
+def get_period_end(filing_obj, filing):
+    period = (
+        getattr(filing_obj, "report_period", None)
+        or getattr(filing_obj, "report_date", None)
+        or getattr(filing, "report_date", None)
+        or getattr(filing, "filing_date", None)
+    )
+    return str(period)
 
 
 def classify_action(row):
@@ -71,7 +83,7 @@ def run_crawler():
 
             latest_obj = latest_filing.obj()
             prev_obj = filings[1].obj()
-            period_end = str(latest_obj.report_date)
+            period_end = get_period_end(latest_obj, latest_filing)
 
             df_curr = clean_13f_df(latest_obj)
             df_prev = clean_13f_df(prev_obj)
