@@ -2,7 +2,7 @@ name: Daily SEC 13F Crawler
 
 on:
   schedule:
-    # Runs daily at 08:00 UTC (change if you prefer another time)
+    # Runs daily at 08:00 UTC (4:00 PM AWST / 3:00 AM EST)
     - cron: "0 8 * * *"
   workflow_dispatch: # Lets you click "Run workflow" manually
 
@@ -28,3 +28,17 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python crawler.py
+
+      - name: Run 13D/13G crawler
+        env:
+          SEC_IDENTITY: ${{ secrets.SEC_IDENTITY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python crawl_13dg.py
+
+      - name: Run Form 4 crawler
+        env:
+          SEC_IDENTITY: ${{ secrets.SEC_IDENTITY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python crawl_form4.py
