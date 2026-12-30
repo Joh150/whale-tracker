@@ -5,6 +5,8 @@ from supabase import create_client
 
 st.set_page_config(page_title="SEC Whale Tracker", layout="wide")
 
+DEFAULT_WATCHLIST = ["MSFT", "AMZN", "UBER", "META", "GOOGL"]
+
 
 @st.cache_resource
 def get_supabase():
@@ -15,6 +17,11 @@ def get_supabase():
 
 
 supabase = get_supabase()
+
+
+def _normalize_cik(value: str | None) -> str:
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    return digits.lstrip("0")
 
 
 def _fetch_rows(table: str, order_col: str | None = None, desc: bool = True, limit: int = 500):
@@ -39,10 +46,27 @@ def _fetch_cusip_ticker_map() -> dict[str, str]:
     except Exception:
         return {}
     return {
-        str(r["cusip"]).strip().upper(): str(r["ticker"]).strip()
+        str(r["cusip"]).strip().upper(): str(r["ticker"]).strip().upper()
         for r in rows
         if r.get("cusip") and r.get("ticker")
     }
+
+
+@st.cache_data(ttl=300)
+def _fetch_watchlist_tickers() -> list[str]:
+    try:
+        rows = (
+            supabase.table("watchlist_tickers")
+            .select("ticker,is_active")
+            .eq("is_active", True)
+            .execute()
+            .data
+            or []
+        )
+        tickers = sorted({str(r["ticker"]).strip().upper() for r in rows if r.get("ticker")})
+        return tickers or DEFAULT_WATCHLIST
+    except Exception:
+        return DEFAULT_WATCHLIST
 
 
 def _attach_tickers(df: pd.DataFrame) -> pd.DataFrame:
@@ -60,30 +84,87 @@ def _attach_tickers(df: pd.DataFrame) -> pd.DataFrame:
     )
     mapped = norm_cusip.map(cusip_lookup)
     if "ticker" in out.columns:
-        out["ticker"] = out["ticker"].where(
-            out["ticker"].notna() & (out["ticker"].astype(str).str.strip() != ""),
-            mapped,
-        )
+        existing = out["ticker"].fillna("").astype(str).str.strip().str.upper()
+        out["ticker"] = existing.where(existing != "", mapped)
     else:
         out["ticker"] = mapped
     return out
 
 
+def _apply_ownership_filters(
+    df: pd.DataFrame,
+    selected_cik: str | None,
+    apply_cik_to_13dg: bool,
+    watchlist_only: bool,
+    watchlist_tickers: set[str],
+    hide_unmapped: bool,
+    ticker_query: str,
+) -> pd.DataFrame:
+    out = df.copy()
+
+    if selected_cik and apply_cik_to_13dg and "filer_cik" in out.columns:
+        target_cik = _normalize_cik(selected_cik)
+        out = out[out["filer_cik"].map(_normalize_cik) == target_cik]
+
+    ticker_series = (
+        out["ticker"].fillna("").astype(str).str.strip().str.upper()
+        if "ticker" in out.columns
+        else pd.Series("", index=out.index)
+    )
+
+    if hide_unmapped:
+        out = out[ticker_series != ""]
+        ticker_series = ticker_series.loc[out.index]
+
+    if watchlist_only:
+        out = out[ticker_series.isin(watchlist_tickers)]
+        ticker_series = ticker_series.loc[out.index]
+
+    q = ticker_query.strip().upper()
+    if q:
+        issuer_series = (
+            out["issuer_name"].fillna("").astype(str).str.upper()
+            if "issuer_name" in out.columns
+            else pd.Series("", index=out.index)
+        )
+        out = out[ticker_series.str.contains(q, regex=False) | issuer_series.str.contains(q, regex=False)]
+
+    return out
+
+
 investors = _fetch_rows("investors", order_col="name", desc=False, limit=100)
 investor_df = pd.DataFrame(investors)
+watchlist_list = _fetch_watchlist_tickers()
+watchlist_set = set(watchlist_list)
 
 with st.sidebar:
     st.header("Filters")
     selected_cik = None
     if not investor_df.empty and "cik" in investor_df.columns:
         label_map = {
-            f"{row.get('name', row['cik'])} ({row['cik']})": row["cik"]
+            f"{row.get('name', row['cik'])} ({row['cik']})": str(row["cik"])
             for _, row in investor_df.iterrows()
         }
         options = ["All Investors"] + list(label_map.keys())
         choice = st.selectbox("Investor", options)
         if choice != "All Investors":
             selected_cik = label_map[choice]
+
+    apply_cik_to_13dg = st.checkbox(
+        "Filter 13D/13G by selected investor",
+        value=False,
+        disabled=selected_cik is None,
+        help="Most 13D/13G filers are activist/small-cap funds outside the 13F whale list.",
+    )
+    watchlist_only = st.checkbox(
+        "Watchlist tickers only (13D/13G)",
+        value=False,
+        help=f"Active watchlist: {', '.join(watchlist_list)}",
+    )
+    hide_unmapped = st.checkbox("Hide unmapped tickers (13D/13G)", value=False)
+    ticker_query = st.text_input("Ticker or issuer search", placeholder="e.g. MSFT, OXLC").strip()
+
+    st.caption(f"Watchlist: {', '.join(watchlist_list)}")
 
     st.divider()
     if st.button("Clear cache"):
@@ -183,6 +264,16 @@ with tab_13d:
         df_13d["signal"] = df_13d.apply(_signal, axis=1)
         df_13d = df_13d.sort_values("filing_date", ascending=False)
 
+        df_13d = _apply_ownership_filters(
+            df_13d,
+            selected_cik=selected_cik,
+            apply_cik_to_13dg=apply_cik_to_13dg,
+            watchlist_only=watchlist_only,
+            watchlist_tickers=watchlist_set,
+            hide_unmapped=hide_unmapped,
+            ticker_query=ticker_query,
+        )
+
         preferred_cols = [
             "signal",
             "ticker",
@@ -208,7 +299,10 @@ with tab_13d:
             "Tickers resolve from cusip_ticker_map (with CUSIP fallback). "
             "Signals on 13D/A are inferred from filing-to-filing share deltas—verify Item 4/5 for group changes, derivatives, or reclassifications."
         )
-        st.dataframe(df_13d[ordered_cols], use_container_width=True)
+        if not df_13d.empty:
+            st.dataframe(df_13d[ordered_cols], use_container_width=True)
+        else:
+            st.info("No Schedule 13D / 13D/A filings match the current filters.")
     else:
         st.info("No Schedule 13D / 13D/A filings in Supabase yet.")
 
@@ -225,7 +319,19 @@ with tab_13g:
     )
     if rows:
         df_13g = _attach_tickers(pd.DataFrame(rows))
-        st.dataframe(df_13g, use_container_width=True)
+        df_13g = _apply_ownership_filters(
+            df_13g,
+            selected_cik=selected_cik,
+            apply_cik_to_13dg=apply_cik_to_13dg,
+            watchlist_only=watchlist_only,
+            watchlist_tickers=watchlist_set,
+            hide_unmapped=hide_unmapped,
+            ticker_query=ticker_query,
+        )
+        if not df_13g.empty:
+            st.dataframe(df_13g, use_container_width=True)
+        else:
+            st.info("No Schedule 13G / 13G/A filings match the current filters.")
     else:
         st.info("No Schedule 13G / 13G/A filings in Supabase yet.")
 
@@ -240,7 +346,12 @@ with tab_form4:
         or []
     )
     if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        df_form4 = pd.DataFrame(rows)
+        if watchlist_only and "ticker" in df_form4.columns:
+            df_form4 = df_form4[df_form4["ticker"].astype(str).str.upper().isin(watchlist_set)]
+        if ticker_query and "ticker" in df_form4.columns:
+            df_form4 = df_form4[df_form4["ticker"].astype(str).str.upper().str.contains(ticker_query.upper(), regex=False)]
+        st.dataframe(df_form4, use_container_width=True)
     else:
         st.info("No Form 4 transactions in Supabase yet.")
 
