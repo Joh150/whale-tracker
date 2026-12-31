@@ -261,4 +261,4 @@ with tab_13d:
                     return "TRIM (INFERRED)"
             return "NO PRIOR FILING (VERIFY ITEM 4/5)"
 
-        df_13d["signal"] = df_13d
+        df_13d["signal"] = df_13d.apply(_signal, axis=1)
